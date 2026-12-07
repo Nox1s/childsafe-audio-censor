@@ -187,10 +187,9 @@ class LookaheadRingBuffer:
             local_s = overlap_start - chunk_start
             local_e = overlap_end - chunk_start
 
-            # Only apply fade at the actual start/end of the full censor interval
+            # Apply fade-in ONLY at iv_start and fade-out ONLY at iv_end so multi-chunk words never leak mid-word
             is_interval_start = overlap_start == iv_start
             is_interval_end = overlap_end == iv_end
-            fade_ms = self.fade_ms if (is_interval_start or is_interval_end) else 0.0
 
             censored, self._beep_phase = apply_censor_with_crossfade(
                 chunk[local_s:local_e],
@@ -198,7 +197,9 @@ class LookaheadRingBuffer:
                 sample_rate=self.sample_rate,
                 freq_hz=self.beep_freq_hz,
                 volume=self.beep_volume,
-                fade_ms=fade_ms,
+                fade_ms=self.fade_ms,
                 phase_offset=self._beep_phase,
+                fade_in=is_interval_start,
+                fade_out=is_interval_end,
             )
             chunk[local_s:local_e] = censored

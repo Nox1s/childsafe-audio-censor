@@ -20,6 +20,8 @@ class VoskWorker:
     and invokes `on_profanity` whenever a profane word is detected in Partial or Final results.
     """
 
+    ASR_SAMPLE_RATE = 16000
+
     def __init__(
         self,
         model_path: str,
@@ -42,10 +44,11 @@ class VoskWorker:
         self._thread: Optional[threading.Thread] = None
         self._last_partial_word: str = ""
         self._last_partial_time: float = 0.0
-        self._stream_origin_frame: Optional[int] = None
+        self._fed_16k_samples: int = 0
 
     def start(self) -> None:
         self._stop_event.clear()
+        self._fed_16k_samples = 0
         self._thread = threading.Thread(target=self._run, name="VoskASRWorker", daemon=True)
         self._thread.start()
 
@@ -60,7 +63,7 @@ class VoskWorker:
 
             SetLogLevel(-1)
             model = Model(self.model_path)
-            recognizer = KaldiRecognizer(model, 16000)
+            recognizer = KaldiRecognizer(model, self.ASR_SAMPLE_RATE)
             recognizer.SetWords(True)
         except Exception as exc:
             logger.exception("Failed to initialize Vosk model at %s: %s", self.model_path, exc)
@@ -70,21 +73,21 @@ class VoskWorker:
 
         while not self._stop_event.is_set():
             try:
-                pcm16, chunk_start_frame, chunk_end_frame = self.audio_queue.get(timeout=0.1)
+                pcm16, _chunk_start_frame, chunk_end_frame = self.audio_queue.get(timeout=0.1)
             except queue.Empty:
                 continue
 
             if not pcm16:
                 continue
 
-            if self._stream_origin_frame is None:
-                self._stream_origin_frame = chunk_start_frame
-
             try:
+                self._fed_16k_samples += len(pcm16) // 2
+                fed_total_sec = self._fed_16k_samples / float(self.ASR_SAMPLE_RATE)
+
                 is_final = recognizer.AcceptWaveform(pcm16)
                 if is_final:
                     result = json.loads(recognizer.Result())
-                    self._process_final(result, chunk_end_frame)
+                    self._process_final(result, chunk_end_frame, fed_total_sec)
                     self._last_partial_word = ""
                 else:
                     partial = json.loads(recognizer.PartialResult())
@@ -129,26 +132,28 @@ class VoskWorker:
                     )
                 )
 
-    def _process_final(self, result: dict, current_frame: int) -> None:
+    def _process_final(self, result: dict, current_frame: int, fed_total_sec: float) -> None:
         word_items = result.get("result", [])
         if not word_items:
             return
 
-        origin = self._stream_origin_frame or 0
         for item in self.profanity_filter.find_profanity_in_vosk_words(word_items):
             start_sec = float(item.get("start", 0.0))
             end_sec = float(item.get("end", start_sec + 0.35))
 
+            # Map Vosk cumulative audio seconds relative to fed_total_sec -> immune to pause/resume drift
+            ago_start_sec = max(0.0, fed_total_sec - start_sec)
+            ago_end_sec = max(0.0, fed_total_sec - end_sec)
+
             start_frame = max(
                 0,
-                origin + int(round(start_sec * self.source_sample_rate)) - self.padding_before_frames,
+                current_frame - int(round(ago_start_sec * self.source_sample_rate)) - self.padding_before_frames,
             )
             end_frame = (
-                origin + int(round(end_sec * self.source_sample_rate)) + self.padding_after_frames
+                current_frame - int(round(ago_end_sec * self.source_sample_rate)) + self.padding_after_frames
             )
 
-            # Fallback guard if timestamps drift
-            if end_frame < current_frame - int(4.0 * self.source_sample_rate):
+            if end_frame <= start_frame or end_frame < current_frame - int(4.5 * self.source_sample_rate):
                 continue
 
             if self.on_profanity is not None:

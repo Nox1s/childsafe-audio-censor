@@ -37,6 +37,8 @@ def apply_censor_with_crossfade(
     volume: float = 0.35,
     fade_ms: float = 15.0,
     phase_offset: float = 0.0,
+    fade_in: bool = True,
+    fade_out: bool = True,
 ) -> tuple[np.ndarray, float]:
     """Replace an audio segment with a beep or silence using smooth crossfade edges to prevent clicks."""
     if audio.size == 0:
@@ -60,14 +62,19 @@ def apply_censor_with_crossfade(
         next_phase = phase_offset
 
     fade_frames = int(round(sample_rate * (fade_ms / 1000.0)))
-    fade_frames = min(fade_frames, num_frames // 2)
+    if fade_in and fade_out:
+        fade_frames = min(fade_frames, num_frames // 2)
+    else:
+        fade_frames = min(fade_frames, num_frames)
 
-    if fade_frames > 1:
+    if fade_frames > 1 and (fade_in or fade_out):
         # Raised-cosine (Hann half-window) envelope for click-free transitions
         ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fade_frames, dtype=np.float32)))
         mask = np.ones(num_frames, dtype=np.float32)
-        mask[:fade_frames] = ramp
-        mask[-fade_frames:] = ramp[::-1]
+        if fade_in:
+            mask[:fade_frames] = ramp
+        if fade_out:
+            mask[-fade_frames:] = ramp[::-1]
         mask_2d = mask[:, np.newaxis]
         result = buf * (1.0 - mask_2d) + replacement * mask_2d
     else:

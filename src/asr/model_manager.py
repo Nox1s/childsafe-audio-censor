@@ -40,6 +40,16 @@ def is_model_installed(language: str = "ru") -> bool:
     return model_dir.exists() and (model_dir / "conf").exists()
 
 
+def _safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path) -> None:
+    """Extract ZIP archive while preventing path traversal (Zip Slip)."""
+    resolved_dest = dest_dir.resolve()
+    for member in zf.infolist():
+        member_target = (dest_dir / member.filename).resolve()
+        if not member_target.is_relative_to(resolved_dest):
+            raise RuntimeError(f"Небезопасный путь внутри архива модели: {member.filename}")
+    zf.extractall(dest_dir)
+
+
 def ensure_model_installed(
     language: str = "ru",
     progress_callback: Optional[Callable[[int, str], None]] = None,
@@ -60,18 +70,27 @@ def ensure_model_installed(
     if progress_callback:
         progress_callback(0, f"Скачивание модели {info['name']}...")
 
-    def _reporthook(block_num: int, block_size: int, total_size: int) -> None:
-        if progress_callback and total_size > 0:
-            pct = min(90, int((block_num * block_size * 90) / total_size))
-            progress_callback(pct, f"Скачивание {info['name']}: {pct}%")
-
     try:
-        urllib.request.urlretrieve(url, str(zip_path), reporthook=_reporthook)
+        req = urllib.request.Request(url, headers={"User-Agent": "ChildSafeAudioCensor/1.0"})
+        with urllib.request.urlopen(req, timeout=30) as resp, zip_path.open("wb") as out_f:
+            total_size = int(resp.headers.get("Content-Length") or 0)
+            downloaded = 0
+            chunk_size = 65536
+            while True:
+                chunk = resp.read(chunk_size)
+                if not chunk:
+                    break
+                out_f.write(chunk)
+                downloaded += len(chunk)
+                if progress_callback and total_size > 0:
+                    pct = min(90, int((downloaded * 90) / total_size))
+                    progress_callback(pct, f"Скачивание {info['name']}: {pct}%")
+
         if progress_callback:
             progress_callback(92, f"Распаковка {info['name']}...")
 
         with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(models_dir)
+            _safe_extract_zip(zf, models_dir)
 
         if not is_model_installed(language):
             raise RuntimeError(f"Распакованная модель {info['name']} повреждена.")

@@ -46,6 +46,27 @@ def test_ring_buffer_censors_exact_interval_mute() -> None:
     assert np.allclose(full[400:500], 0.5)
 
 
+def test_ring_buffer_multi_chunk_crossfade_no_mid_word_leakage() -> None:
+    """Ensure fade-in/out only happen at interval boundaries, never at chunk boundaries mid-word."""
+    sr = 10000
+    buf = LookaheadRingBuffer(sample_rate=sr, channels=1, delay_sec=0.1)
+    buf.censor_mode = "mute"
+    buf.fade_ms = 15.0  # 150 frames fade
+
+    # Constant loud signal 0.9; censor [500, 2500) and read in small 256-frame chunks
+    buf.write(np.full((4000, 1), 0.9, dtype=np.float32))
+    buf.mark_censor_range(500, 2500)
+
+    chunks = [buf.read(256) for _ in range(11)]  # 2816 frames read
+    full = np.vstack(chunks).reshape(-1)
+
+    # Interior [700, 2300) spanning multiple 256-frame chunk boundaries must stay 100% muted (0.0)
+    assert np.allclose(full[700:2300], 0.0, atol=1e-6)
+    # Outside [0, 500) and [2500, 2816) must stay untouched (0.9)
+    assert np.allclose(full[:500], 0.9)
+    assert np.allclose(full[2500:2816], 0.9)
+
+
 def test_ring_buffer_censors_with_beep_no_clipping() -> None:
     sr = 48000
     buf = LookaheadRingBuffer(sample_rate=sr, channels=2, delay_sec=0.1)
