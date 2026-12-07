@@ -7,13 +7,15 @@ import queue
 import sys
 import threading
 import time
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Union
 
 import numpy as np
 import sounddevice as sd
 
 from src.asr.vosk_worker import VoskWorker
+from src.asr.whisper_worker import WhisperWorker
 from src.audio.dsp import apply_censor_with_crossfade
+from src.audio.lookahead_engine import build_asr_worker
 from src.core.config import AppConfig
 from src.core.events import CensorEvent, EngineState, StatusEvent
 from src.filter.profanity_filter import ProfanityFilter
@@ -25,7 +27,7 @@ class _AppSessionDucker:
     """
     Ducks ONLY other applications' Windows audio sessions (browsers, music players, games)
     via WASAPI AudioSessionManager (`ISimpleAudioVolume`), keeping Windows Master Volume
-    and our own process's 1000 Hz censor beep at 100% full clarity!
+    and our own process's 1000 Hz censor beep at 100% full clarity.
     """
 
     def __init__(self) -> None:
@@ -104,7 +106,7 @@ class _AppSessionDucker:
 class LoopbackAudioEngine:
     """
     Zero-driver fallback engine for Windows 11.
-    Captures desktop audio via PyAudioWPatch WASAPI Loopback, detects profanity via Vosk,
+    Captures desktop audio via PyAudioWPatch WASAPI Loopback, detects profanity via Faster-Whisper/Vosk,
     instantly mutes other apps' audio sessions, and plays a clean audible censor beep.
     """
 
@@ -112,7 +114,7 @@ class LoopbackAudioEngine:
         self,
         config: AppConfig,
         profanity_filter: ProfanityFilter,
-        model_path: str,
+        model_path: Optional[str] = None,
         on_censor: Optional[Callable[[CensorEvent], None]] = None,
         on_status: Optional[Callable[[StatusEvent], None]] = None,
         on_transcript: Optional[Callable[[str], None]] = None,
@@ -128,8 +130,8 @@ class LoopbackAudioEngine:
         self._active = threading.Event()
         self._stop_event = threading.Event()
         self._capture_thread: Optional[threading.Thread] = None
-        self._asr_queue: queue.Queue = queue.Queue(maxsize=96)
-        self._asr_worker: Optional[VoskWorker] = None
+        self._asr_queue: queue.Queue = queue.Queue(maxsize=128)
+        self._asr_worker: Optional[Union[WhisperWorker, VoskWorker]] = None
         self._ducker = _AppSessionDucker()
         self._last_beep_time = 0.0
         self._ignore_capture_until = 0.0
@@ -208,13 +210,13 @@ class LoopbackAudioEngine:
             channels = int(default_speakers["maxInputChannels"])
             chunk_frames = 2048
 
-            self._asr_queue = queue.Queue(maxsize=96)
-            self._asr_worker = VoskWorker(
-                model_path=self.model_path,
+            self._asr_queue = queue.Queue(maxsize=128)
+            self._asr_worker = build_asr_worker(
+                config=self.config,
                 audio_queue=self._asr_queue,
                 profanity_filter=self.profanity_filter,
+                vosk_model_path=self.model_path,
                 source_sample_rate=sample_rate,
-                music_mode=self.config.music_mode,
                 padding_before_ms=0,
                 padding_after_ms=0,
                 on_profanity=self._handle_profanity,
@@ -279,7 +281,6 @@ class LoopbackAudioEngine:
         self._last_beep_time = now
 
         duration_ms = self.config.ducking_duration_ms
-        # Mute other apps completely (0.0) during the swear word while our own beep plays at full configured volume!
         duck_to = 0.0 if self.config.censor_type == "mute" else min(0.02, self.config.ducking_level)
         self._ducker.duck(duck_to, duration_ms)
 

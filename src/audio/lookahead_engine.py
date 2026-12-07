@@ -1,15 +1,16 @@
-"""Lookahead audio censorship engine (VB-Cable -> RingBuffer -> Speakers) with zero callback DSP."""
+"""Lookahead audio censorship engine (VB-Cable -> RingBuffer -> Speakers) supporting Faster-Whisper & Vosk."""
 from __future__ import annotations
 
 import logging
 import queue
 import threading
-from typing import Callable, Optional
+from typing import Callable, Optional, Union
 
 import numpy as np
 import sounddevice as sd
 
 from src.asr.vosk_worker import VoskWorker
+from src.asr.whisper_worker import WhisperWorker
 from src.audio.devices import (
     find_default_speakers_excluding_vbcable,
     find_device_by_name,
@@ -23,17 +24,65 @@ from src.filter.profanity_filter import ProfanityFilter
 logger = logging.getLogger(__name__)
 
 
+def build_asr_worker(
+    config: AppConfig,
+    audio_queue: queue.Queue,
+    profanity_filter: ProfanityFilter,
+    vosk_model_path: Optional[str],
+    source_sample_rate: int,
+    padding_before_ms: int,
+    padding_after_ms: int,
+    on_profanity: Callable[[CensorEvent], None],
+    on_transcript: Optional[Callable[[str], None]],
+) -> Union[WhisperWorker, VoskWorker]:
+    """Create Faster-Whisper worker (preferred for songs) or fallback to VoskWorker."""
+    if config.asr_engine == "whisper":
+        try:
+            import faster_whisper  # noqa: F401
+
+            return WhisperWorker(
+                audio_queue=audio_queue,
+                profanity_filter=profanity_filter,
+                language=config.language,
+                model_size=config.whisper_model_size,
+                lyrics_assist=config.lyrics_assist,
+                source_sample_rate=source_sample_rate,
+                music_mode=config.music_mode,
+                padding_before_ms=padding_before_ms,
+                padding_after_ms=padding_after_ms,
+                on_profanity=on_profanity,
+                on_transcript=on_transcript,
+            )
+        except ImportError:
+            logger.warning("faster-whisper not installed; falling back to VoskWorker")
+
+    if not vosk_model_path:
+        raise RuntimeError("Не установлен пакет faster-whisper и не указана модель Vosk.")
+
+    return VoskWorker(
+        model_path=vosk_model_path,
+        audio_queue=audio_queue,
+        profanity_filter=profanity_filter,
+        source_sample_rate=source_sample_rate,
+        music_mode=config.music_mode,
+        padding_before_ms=padding_before_ms,
+        padding_after_ms=padding_after_ms,
+        on_profanity=on_profanity,
+        on_transcript=on_transcript,
+    )
+
+
 class LookaheadAudioEngine:
     """
     Captures system audio from VB-Cable Output, delays playback via LookaheadRingBuffer,
-    runs Vosk ASR on a background DSP-preprocessed stream, and replaces profane segments before output.
+    runs Faster-Whisper (or Vosk) on a spectral vocal-isolated stream, and replaces profane segments before output.
     """
 
     def __init__(
         self,
         config: AppConfig,
         profanity_filter: ProfanityFilter,
-        model_path: str,
+        model_path: Optional[str] = None,
         on_censor: Optional[Callable[[CensorEvent], None]] = None,
         on_status: Optional[Callable[[StatusEvent], None]] = None,
         on_transcript: Optional[Callable[[str], None]] = None,
@@ -47,11 +96,11 @@ class LookaheadAudioEngine:
 
         self._sample_rate = 48000
         self._channels = 2
-        self._blocksize = 2048  # ~42.6ms at 48kHz — stable against Windows scheduler jitter
+        self._blocksize = 2048
 
         self._ring_buffer: Optional[LookaheadRingBuffer] = None
-        self._asr_queue: queue.Queue = queue.Queue(maxsize=96)
-        self._asr_worker: Optional[VoskWorker] = None
+        self._asr_queue: queue.Queue = queue.Queue(maxsize=128)
+        self._asr_worker: Optional[Union[WhisperWorker, VoskWorker]] = None
 
         self._input_stream: Optional[sd.InputStream] = None
         self._output_stream: Optional[sd.OutputStream] = None
@@ -115,18 +164,19 @@ class LookaheadAudioEngine:
             sample_rate=self._sample_rate,
             channels=self._channels,
             delay_sec=self.config.delay_sec,
+            max_buffer_sec=10.0,
         )
         self._ring_buffer.censor_mode = self.config.censor_type
         self._ring_buffer.beep_freq_hz = self.config.beep_freq_hz
         self._ring_buffer.beep_volume = self.config.beep_volume
 
-        self._asr_queue = queue.Queue(maxsize=96)
-        self._asr_worker = VoskWorker(
-            model_path=self.model_path,
+        self._asr_queue = queue.Queue(maxsize=128)
+        self._asr_worker = build_asr_worker(
+            config=self.config,
             audio_queue=self._asr_queue,
             profanity_filter=self.profanity_filter,
+            vosk_model_path=self.model_path,
             source_sample_rate=self._sample_rate,
-            music_mode=self.config.music_mode,
             padding_before_ms=self.config.padding_before_ms,
             padding_after_ms=self.config.padding_after_ms,
             on_profanity=self._handle_profanity,
@@ -176,7 +226,6 @@ class LookaheadAudioEngine:
         if self._ring_buffer is None:
             return
 
-        # Fast memcpy only — zero DSP inside realtime audio callback!
         start_frame, end_frame = self._ring_buffer.write(indata)
 
         if self._active.is_set():

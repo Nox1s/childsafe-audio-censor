@@ -1,4 +1,4 @@
-"""Settings dialog with live ASR monitor, dictionary folder access, and audio test."""
+"""Settings dialog with Faster-Whisper song engine selector, LRCLIB toggle, and live ASR monitor."""
 from __future__ import annotations
 
 import os
@@ -38,13 +38,13 @@ from src.core.config import AppConfig, get_resource_path
 
 
 class SettingsDialog(QDialog):
-    """Configuration dialog with live speech recognition monitor."""
+    """Configuration dialog with live speech/song recognition monitor."""
 
     def __init__(self, config: AppConfig, parent=None) -> None:
         super().__init__(parent)
         self._config = deepcopy(config)
-        self.setWindowTitle("Настройки и монитор — ChildSafe Audio Censor")
-        self.setMinimumWidth(560)
+        self.setWindowTitle("Настройки и монитор песен — ChildSafe Audio Censor v2.0")
+        self.setMinimumWidth(600)
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
 
         self._build_ui()
@@ -54,8 +54,7 @@ class SettingsDialog(QDialog):
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
 
-        # Live ASR monitor box at the top so the user can see what Vosk hears in real time
-        self.live_monitor_label = QLabel("Слушаю эфир: (включите защиту и запустите видео/песню)")
+        self.live_monitor_label = QLabel("Слушаю эфир: (включите защиту и запустите песню или видео)")
         self.live_monitor_label.setWordWrap(True)
         self.live_monitor_label.setStyleSheet(
             "background-color: #14171F; color: #A7F3D0; border: 1px solid #2D3748; "
@@ -66,15 +65,33 @@ class SettingsDialog(QDialog):
         tabs = QTabWidget(self)
         layout.addWidget(tabs)
 
-        # --- Tab 1: Audio & Mode ---
+        # --- Tab 1: Audio, AI Engine & Song Mode ---
         audio_tab = QWidget()
         audio_form = QFormLayout(audio_tab)
         audio_form.setSpacing(10)
 
+        self.engine_combo = QComboBox()
+        self.engine_combo.addItem(
+            "Faster-Whisper AI (Рекомендуется — точное распознавание песен и рэпа)",
+            "whisper",
+        )
+        self.engine_combo.addItem(
+            "Vosk Small (Ультра-лёгкий режим для слабых ПК и чистой речи)",
+            "vosk",
+        )
+        audio_form.addRow("Нейросеть речи:", self.engine_combo)
+
+        self.whisper_size_combo = QComboBox()
+        self.whisper_size_combo.addItem("Авто (GPU -> Small / CPU -> Base)", "auto")
+        self.whisper_size_combo.addItem("Small (~460 МБ — максимальная точность на сложных песнях)", "small")
+        self.whisper_size_combo.addItem("Base (~145 МБ — быстрый баланс для любого процессора)", "base")
+        self.whisper_size_combo.addItem("Tiny (~75 МБ — минимальная загрузка CPU)", "tiny")
+        audio_form.addRow("Модель Whisper:", self.whisper_size_combo)
+
         self.mode_combo = QComboBox()
-        self.mode_combo.addItem("Точный режим (VB-Cable + буфер задержки)", "lookahead")
+        self.mode_combo.addItem("Точный режим (VB-Cable + буфер 2.4 с — 100% вырезание до звука)", "lookahead")
         self.mode_combo.addItem("Быстрый режим (WASAPI Loopback, без драйверов)", "fallback")
-        audio_form.addRow("Режим работы:", self.mode_combo)
+        audio_form.addRow("Режим перехвата:", self.mode_combo)
 
         vbcable_row = QHBoxLayout()
         self.vbcable_status = QLabel()
@@ -98,8 +115,8 @@ class SettingsDialog(QDialog):
 
         delay_row = QHBoxLayout()
         self.delay_slider = QSlider(Qt.Orientation.Horizontal)
-        self.delay_slider.setRange(8, 30)  # 0.8s .. 3.0s
-        self.delay_label = QLabel("1.6 с")
+        self.delay_slider.setRange(10, 45)  # 1.0s .. 4.5s
+        self.delay_label = QLabel("2.4 с")
         self.delay_slider.valueChanged.connect(
             lambda v: self.delay_label.setText(f"{v / 10.0:.1f} с")
         )
@@ -108,11 +125,16 @@ class SettingsDialog(QDialog):
         audio_form.addRow("Задержка буфера:", delay_row)
 
         self.music_mode_cb = QCheckBox(
-            "Режим музыки (выделение центрального вокала 250–3800 Гц)"
+            "Спектральное выделение вокала (STFT Mid/Side очистка голоса от бита и гитар)"
         )
         audio_form.addRow("", self.music_mode_cb)
 
-        tabs.addTab(audio_tab, "Аудио и режим")
+        self.lyrics_assist_cb = QCheckBox(
+            "Авто-поиск текста текущей песни через LRCLIB.net (подсказывает нейросети слова трека)"
+        )
+        audio_form.addRow("", self.lyrics_assist_cb)
+
+        tabs.addTab(audio_tab, "Нейросеть и аудио")
 
         # --- Tab 2: Censorship & Dictionaries ---
         censor_tab = QWidget()
@@ -127,7 +149,7 @@ class SettingsDialog(QDialog):
         vol_row = QHBoxLayout()
         self.vol_slider = QSlider(Qt.Orientation.Horizontal)
         self.vol_slider.setRange(5, 100)
-        self.vol_label = QLabel("35%")
+        self.vol_label = QLabel("45%")
         self.vol_slider.valueChanged.connect(lambda v: self.vol_label.setText(f"{v}%"))
         vol_row.addWidget(self.vol_slider, stretch=1)
         vol_row.addWidget(self.vol_label)
@@ -149,9 +171,9 @@ class SettingsDialog(QDialog):
         censor_form.addRow("", btn_tools_row)
 
         self.lang_combo = QComboBox()
-        self.lang_combo.addItem("Русский (vosk-model-small-ru)", "ru")
-        self.lang_combo.addItem("English (vosk-model-small-en)", "en")
-        censor_form.addRow("Язык речи (ASR):", self.lang_combo)
+        self.lang_combo.addItem("Русский (RU + англ. сленг)", "ru")
+        self.lang_combo.addItem("English (EN)", "en")
+        censor_form.addRow("Основной язык:", self.lang_combo)
 
         self.blacklist_edit = QPlainTextEdit()
         self.blacklist_edit.setPlaceholderText("Свои запрещённые слова (по одному на строку, например: блин)")
@@ -165,7 +187,6 @@ class SettingsDialog(QDialog):
 
         tabs.addTab(censor_tab, "Цензура и словари")
 
-        # --- Buttons ---
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
         cancel_btn = QPushButton("Отмена")
@@ -178,7 +199,7 @@ class SettingsDialog(QDialog):
         layout.addLayout(btn_row)
 
     def update_live_transcript(self, text: str) -> None:
-        snippet = text[-95:] if len(text) > 95 else text
+        snippet = text[-110:] if len(text) > 110 else text
         self.live_monitor_label.setText(f"Что слышит нейросеть: {snippet}")
 
     def notify_censored_word(self, word: str) -> None:
@@ -217,6 +238,8 @@ class SettingsDialog(QDialog):
             self.output_combo.addItem(f"{dev.name} [{dev.hostapi_name}]", dev.name)
 
     def _load_values(self) -> None:
+        self._select_combo_data(self.engine_combo, self._config.asr_engine)
+        self._select_combo_data(self.whisper_size_combo, self._config.whisper_model_size)
         self._select_combo_data(self.mode_combo, self._config.mode)
         self._select_combo_data(self.input_combo, self._config.input_device)
         self._select_combo_data(self.output_combo, self._config.output_device)
@@ -225,6 +248,7 @@ class SettingsDialog(QDialog):
 
         self.delay_slider.setValue(int(round(self._config.delay_sec * 10)))
         self.music_mode_cb.setChecked(self._config.music_mode)
+        self.lyrics_assist_cb.setChecked(self._config.lyrics_assist)
         self.vol_slider.setValue(int(round(self._config.beep_volume * 100)))
         self.freq_spin.setValue(int(self._config.beep_freq_hz))
         self.blacklist_edit.setPlainText("\n".join(self._config.custom_blacklist))
@@ -256,11 +280,14 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "Ошибка теста", f"Не удалось воспроизвести тестовый сигнал:\n{exc}")
 
     def _on_save(self) -> None:
+        self._config.asr_engine = str(self.engine_combo.currentData())
+        self._config.whisper_model_size = str(self.whisper_size_combo.currentData())
         self._config.mode = str(self.mode_combo.currentData())
         self._config.input_device = str(self.input_combo.currentData() or "")
         self._config.output_device = str(self.output_combo.currentData() or "")
         self._config.delay_sec = self.delay_slider.value() / 10.0
         self._config.music_mode = self.music_mode_cb.isChecked()
+        self._config.lyrics_assist = self.lyrics_assist_cb.isChecked()
         self._config.censor_type = str(self.censor_type_combo.currentData())
         self._config.beep_volume = self.vol_slider.value() / 100.0
         self._config.beep_freq_hz = int(self.freq_spin.value())

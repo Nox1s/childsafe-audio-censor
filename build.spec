@@ -1,13 +1,16 @@
 # -*- mode: python ; coding: utf-8 -*-
-import os
 from PyInstaller.utils.hooks import collect_all
 
 vosk_datas, vosk_binaries, vosk_hiddenimports = collect_all("vosk")
+fw_datas, fw_binaries, fw_hiddenimports = collect_all("faster_whisper")
+ct2_datas, ct2_binaries, ct2_hiddenimports = collect_all("ctranslate2")
 
 datas = [
     ("config", "config"),
     ("src/ui/styles.qss", "src/ui"),
-] + vosk_datas
+] + vosk_datas + fw_datas + ct2_datas
+
+binaries = vosk_binaries + fw_binaries + ct2_binaries
 
 hiddenimports = [
     "sounddevice",
@@ -18,12 +21,12 @@ hiddenimports = [
     "pycaw",
     "comtypes",
     "pyaudiowpatch",
-] + vosk_hiddenimports
+] + vosk_hiddenimports + fw_hiddenimports + ct2_hiddenimports
 
 a = Analysis(
     ["main.py"],
     pathex=["."],
-    binaries=vosk_binaries,
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

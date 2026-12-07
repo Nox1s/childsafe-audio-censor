@@ -31,14 +31,17 @@ def get_app_data_dir() -> Path:
 @dataclass
 class AppConfig:
     mode: str = "lookahead"  # "lookahead" | "fallback"
+    asr_engine: str = "whisper"  # "whisper" | "vosk"
+    whisper_model_size: str = "auto"  # "auto" | "base" | "small" | "tiny"
+    lyrics_assist: bool = True
     censor_type: str = "beep"  # "beep" | "mute"
-    delay_sec: float = 1.6
-    padding_before_ms: int = 140
-    padding_after_ms: int = 180
+    delay_sec: float = 2.4
+    padding_before_ms: int = 150
+    padding_after_ms: int = 220
     beep_freq_hz: int = 1000
-    beep_volume: float = 0.35
-    ducking_level: float = 0.05
-    ducking_duration_ms: int = 650
+    beep_volume: float = 0.45
+    ducking_level: float = 0.0
+    ducking_duration_ms: int = 700
     music_mode: bool = True
     language: str = "ru"  # "ru" | "en"
     input_device: str = ""
@@ -52,16 +55,20 @@ class AppConfig:
 
     def clamp(self) -> None:
         """Ensure numeric configuration values stay within safe bounds."""
-        self.delay_sec = max(0.8, min(3.0, float(self.delay_sec)))
+        self.delay_sec = max(0.8, min(4.5, float(self.delay_sec)))
         self.padding_before_ms = max(0, min(600, int(self.padding_before_ms)))
         self.padding_after_ms = max(0, min(600, int(self.padding_after_ms)))
         self.beep_freq_hz = max(300, min(3000, int(self.beep_freq_hz)))
         self.beep_volume = max(0.05, min(1.0, float(self.beep_volume)))
         self.ducking_level = max(0.0, min(0.5, float(self.ducking_level)))
-        self.ducking_duration_ms = max(200, min(2000, int(self.ducking_duration_ms)))
+        self.ducking_duration_ms = max(200, min(2500, int(self.ducking_duration_ms)))
         self.overlay_opacity = max(0.4, min(1.0, float(self.overlay_opacity)))
         if self.mode not in ("lookahead", "fallback"):
             self.mode = "lookahead"
+        if self.asr_engine not in ("whisper", "vosk"):
+            self.asr_engine = "whisper"
+        if self.whisper_model_size not in ("auto", "tiny", "base", "small"):
+            self.whisper_model_size = "auto"
         if self.censor_type not in ("beep", "mute"):
             self.censor_type = "beep"
         if self.language not in ("ru", "en"):

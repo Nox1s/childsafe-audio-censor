@@ -1,4 +1,4 @@
-"""Entry point for ChildSafe Audio Censor (Windows 11 system-wide profanity audio censor)."""
+"""Entry point for ChildSafe Audio Censor v2.0 (Faster-Whisper + Spectral Vocal Isolation + LRCLIB)."""
 from __future__ import annotations
 
 import logging
@@ -28,12 +28,21 @@ logging.basicConfig(
 logger = logging.getLogger("ChildSafeAudio")
 
 
+def _has_faster_whisper() -> bool:
+    try:
+        import faster_whisper  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
 class AppController(QObject):
-    """Coordinates audio engine, Vosk model manager, global hotkeys, overlay, and tray UI."""
+    """Coordinates audio engine, Faster-Whisper / Vosk ASR, global hotkeys, overlay, and tray UI."""
 
     status_signal = Signal(object)  # StatusEvent
     censor_signal = Signal(object)  # CensorEvent
-    transcript_signal = Signal(str)  # Live ASR text
+    transcript_signal = Signal(str)  # Live ASR text / LRCLIB track info
     download_progress_signal = Signal(int, str)
     download_finished_signal = Signal(str, str)  # (model_path, error_msg)
     hotkey_signal = Signal()
@@ -56,7 +65,6 @@ class AppController(QObject):
         self._pending_activate_after_download = False
         self._active_settings_dialog: Optional[SettingsDialog] = None
 
-        # UI components
         self.overlay = OverlayWidget(
             initial_x=self.config.overlay_x,
             initial_y=self.config.overlay_y,
@@ -65,7 +73,6 @@ class AppController(QObject):
         self.overlay.set_censor_type(self.config.censor_type)
         self.tray = TrayIcon()
 
-        # Connect internal thread-safe signals
         self.status_signal.connect(self._on_status_ui)
         self.censor_signal.connect(self._on_censor_ui)
         self.transcript_signal.connect(self._on_transcript_ui)
@@ -73,7 +80,6 @@ class AppController(QObject):
         self.download_finished_signal.connect(self._on_model_ready)
         self.hotkey_signal.connect(self.toggle_protection)
 
-        # Connect UI signals
         self.overlay.toggle_requested.connect(self.toggle_protection)
         self.overlay.censor_type_toggled.connect(self.toggle_censor_type)
         self.overlay.settings_requested.connect(self.open_settings)
@@ -85,7 +91,6 @@ class AppController(QObject):
         self.tray.settings_requested.connect(self.open_settings)
         self.tray.quit_requested.connect(self.shutdown)
 
-        # Global hotkey (Ctrl+Shift+M)
         self.hotkeys = GlobalHotkeyManager(
             self.config.hotkey,
             callback=lambda: self.hotkey_signal.emit(),
@@ -95,10 +100,15 @@ class AppController(QObject):
         self.tray.show()
         self.overlay.show()
 
-        # Pre-check or download model on startup
-        self._ensure_model_async(activate_when_done=False)
+        if self.config.asr_engine == "vosk" or not _has_faster_whisper():
+            self._ensure_vosk_model_async(activate_when_done=False)
+        else:
+            self.overlay.set_engine_status(
+                EngineState.STOPPED,
+                "Faster-Whisper готов. Нажмите для включения защиты на песнях и видео.",
+            )
 
-    def _ensure_model_async(self, activate_when_done: bool) -> None:
+    def _ensure_vosk_model_async(self, activate_when_done: bool) -> None:
         if is_model_installed(self.config.language):
             path = str(ensure_model_installed(self.config.language))
             self._model_path = path
@@ -146,8 +156,9 @@ class AppController(QObject):
             self._start_or_toggle_engine(force_active=True)
 
     def toggle_protection(self) -> None:
-        if not self._model_path or not is_model_installed(self.config.language):
-            self._ensure_model_async(activate_when_done=True)
+        use_whisper = self.config.asr_engine == "whisper" and _has_faster_whisper()
+        if not use_whisper and (not self._model_path or not is_model_installed(self.config.language)):
+            self._ensure_vosk_model_async(activate_when_done=True)
             return
         self._start_or_toggle_engine(force_active=None)
 
@@ -163,12 +174,11 @@ class AppController(QObject):
             self.tray.showMessage(
                 "ChildSafe Audio Censor",
                 "VB-Cable не обнаружен — запущен Быстрый режим (WASAPI Loopback). "
-                "Для 100% вырезания мата до его произнесения установите VB-Cable в Настройках.",
+                "Для 100% вырезания мата ДО его звучания в песнях установите VB-Cable в Настройках.",
                 QSystemTrayIcon.MessageIcon.Information,
                 6000,
             )
 
-        assert self._model_path is not None
         if selected_mode == "lookahead":
             self.engine = LookaheadAudioEngine(
                 config=self.config,
@@ -214,6 +224,9 @@ class AppController(QObject):
                 new_cfg = dialog.get_config()
                 needs_restart = (
                     new_cfg.mode != self.config.mode
+                    or new_cfg.asr_engine != self.config.asr_engine
+                    or new_cfg.whisper_model_size != self.config.whisper_model_size
+                    or new_cfg.lyrics_assist != self.config.lyrics_assist
                     or new_cfg.input_device != self.config.input_device
                     or new_cfg.output_device != self.config.output_device
                     or new_cfg.language != self.config.language
@@ -231,8 +244,11 @@ class AppController(QObject):
                     if self.engine is not None:
                         self.engine.stop()
                         self.engine = None
-                    self._model_path = None
-                    self._ensure_model_async(activate_when_done=was_active)
+                    if self.config.asr_engine == "vosk" or not _has_faster_whisper():
+                        self._model_path = None
+                        self._ensure_vosk_model_async(activate_when_done=was_active)
+                    elif was_active:
+                        self._start_or_toggle_engine(force_active=True)
                 elif self.engine is not None:
                     self.engine.update_runtime_settings(self.config)
         finally:

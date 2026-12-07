@@ -1,9 +1,9 @@
-"""DSP utilities: voice bandpass filter for music, resampling to 16kHz, beep generator, and crossfade."""
+"""DSP utilities: STFT spectral center-vocal isolation for songs, resampling to 16kHz, beep generator, and crossfade."""
 from __future__ import annotations
 
 import math
 import numpy as np
-from scipy.signal import butter, resample_poly, sosfilt, sosfilt_zi
+from scipy.signal import butter, istft, resample_poly, sosfilt, sosfilt_zi, stft
 
 
 def generate_beep(
@@ -83,13 +83,61 @@ def apply_censor_with_crossfade(
     return (result[:, 0] if is_1d else result), next_phase
 
 
+def isolate_vocals_spectral(audio: np.ndarray, sample_rate: int = 48000) -> np.ndarray:
+    """
+    Fast STFT Mid/Side spectral vocal isolation for stereo songs.
+    Suppresses wide stereo accompaniment (guitars, synths, pads), 808 sub-bass (<180Hz),
+    and harsh cymbals (>5500Hz) while preserving center-panned lead vocals for Whisper/Vosk.
+    """
+    if audio.size == 0:
+        return np.zeros(0, dtype=np.float32)
+
+    if audio.ndim != 2 or audio.shape[1] < 2 or audio.shape[0] < 512:
+        return (
+            audio.reshape(-1).astype(np.float32, copy=False)
+            if audio.ndim == 1
+            else np.mean(audio, axis=1, dtype=np.float32)
+        )
+
+    left = audio[:, 0].astype(np.float32, copy=False)
+    right = audio[:, 1].astype(np.float32, copy=False)
+    mid = 0.5 * (left + right)
+    side = 0.5 * (left - right)
+
+    # If signal is essentially dual-mono (e.g. podcast/speech video), skip stereo subtraction
+    side_energy = float(np.mean(side * side))
+    mid_energy = float(np.mean(mid * mid)) + 1e-9
+    if side_energy / mid_energy < 0.015:
+        return mid
+
+    nperseg = min(1024, audio.shape[0])
+    noverlap = (nperseg * 3) // 4
+    freqs, _, zm = stft(mid, fs=sample_rate, nperseg=nperseg, noverlap=noverlap)
+    _, _, zs = stft(side, fs=sample_rate, nperseg=nperseg, noverlap=noverlap)
+
+    mag_m = np.abs(zm)
+    mag_s = np.abs(zs)
+
+    # Soft Wiener center mask: attenuates stereo instruments while keeping vocals natural
+    center_mask = mag_m / (mag_m + 1.45 * mag_s + 1e-7)
+    center_mask = np.clip(center_mask, 0.14, 1.0)
+
+    # Suppress kick/808 sub-bass (<180Hz) and hi-hat sizzle (>5800Hz)
+    freq_mask = np.ones_like(freqs, dtype=np.float32)
+    freq_mask[freqs < 180.0] = 0.08
+    freq_mask[freqs > 5800.0] = 0.22
+    total_mask = center_mask * freq_mask[:, np.newaxis]
+
+    _, isolated = istft(zm * total_mask, fs=sample_rate, nperseg=nperseg, noverlap=noverlap)
+    out = isolated[: audio.shape[0]].astype(np.float32, copy=False)
+    if out.shape[0] < audio.shape[0]:
+        out = np.pad(out, (0, audio.shape[0] - out.shape[0]))
+    return out
+
+
 class VoicePreprocessor:
     """
-    Prepares a copy of the audio stream for ASR:
-    - Center-channel (Mid) extraction for stereo music where vocals sit in the center
-    - Bandpass 250-3800Hz to cut sub-bass kick drums while preserving Russian consonants
-    - Smooth EMA automatic gain control (no per-chunk pumping)
-    - Polyphase resampling to 16kHz int16 PCM
+    Prepares a copy of the audio stream for ASR (Faster-Whisper float32 or Vosk int16).
     """
 
     def __init__(
@@ -97,8 +145,8 @@ class VoicePreprocessor:
         input_sample_rate: int = 48000,
         target_sample_rate: int = 16000,
         music_mode: bool = True,
-        lowcut_hz: float = 250.0,
-        highcut_hz: float = 3800.0,
+        lowcut_hz: float = 220.0,
+        highcut_hz: float = 4200.0,
         order: int = 4,
     ) -> None:
         self.input_sample_rate = int(input_sample_rate)
@@ -120,32 +168,38 @@ class VoicePreprocessor:
         self._zi = sosfilt_zi(self._sos) * 0.0
         self._smoothed_rms = 0.08
 
-    def process(self, audio: np.ndarray) -> bytes:
-        """Convert float32 stereo/mono chunk to 16kHz mono int16 PCM bytes for Vosk."""
+    def process_float32(self, audio: np.ndarray, *, use_spectral_isolation: bool = True) -> np.ndarray:
+        """Convert stereo/mono chunk or window to 16kHz mono float32 [-1, 1] for Faster-Whisper."""
         if audio.size == 0:
-            return b""
+            return np.zeros(0, dtype=np.float32)
 
-        if audio.ndim == 2 and audio.shape[1] >= 2:
-            # Mid-channel extraction emphasizes center-panned lead vocals over wide stereo instruments
-            mono = 0.5 * (audio[:, 0].astype(np.float32) + audio[:, 1].astype(np.float32))
+        if self.music_mode and use_spectral_isolation and audio.ndim == 2 and audio.shape[1] >= 2 and audio.shape[0] >= 2048:
+            mono = isolate_vocals_spectral(audio, sample_rate=self.input_sample_rate)
         else:
-            mono = audio.reshape(-1).astype(np.float32, copy=False)
+            if audio.ndim == 2 and audio.shape[1] >= 2:
+                mono = 0.5 * (audio[:, 0].astype(np.float32) + audio[:, 1].astype(np.float32))
+            else:
+                mono = audio.reshape(-1).astype(np.float32, copy=False)
+            if self.music_mode:
+                filtered, self._zi = sosfilt(self._sos, mono, zi=self._zi)
+                mono = filtered.astype(np.float32, copy=False)
 
-        if self.music_mode:
-            filtered, self._zi = sosfilt(self._sos, mono, zi=self._zi)
-            mono = filtered.astype(np.float32, copy=False)
-
-        # Smooth AGC so Kaldi MFCC features stay stable across drum hits
-        chunk_rms = float(np.sqrt(np.mean(mono * mono))) if mono.size > 0 else 0.0
-        if chunk_rms > 1e-4:
-            self._smoothed_rms = 0.92 * self._smoothed_rms + 0.08 * chunk_rms
-            gain = min(3.5, max(0.5, 0.12 / max(self._smoothed_rms, 1e-3)))
-            mono = np.tanh(mono * gain)
+        rms = float(np.sqrt(np.mean(mono * mono))) if mono.size > 0 else 0.0
+        if rms > 1e-4:
+            self._smoothed_rms = 0.88 * self._smoothed_rms + 0.12 * rms
+            gain = min(3.5, max(0.5, 0.14 / max(self._smoothed_rms, 1e-3)))
+            mono = np.tanh(mono * gain).astype(np.float32, copy=False)
 
         if self.input_sample_rate != self.target_sample_rate:
             resampled = resample_poly(mono, self._up, self._down).astype(np.float32, copy=False)
         else:
             resampled = mono
+        return np.clip(resampled, -1.0, 1.0)
 
+    def process(self, audio: np.ndarray) -> bytes:
+        """Convert float32 stereo/mono chunk to 16kHz mono int16 PCM bytes for Vosk."""
+        resampled = self.process_float32(audio, use_spectral_isolation=False)
+        if resampled.size == 0:
+            return b""
         pcm16 = np.clip(resampled * 32767.0, -32768.0, 32767.0).astype(np.int16)
         return pcm16.tobytes()
