@@ -1,6 +1,9 @@
-"""Settings dialog for audio devices, lookahead delay, censorship effect, and custom dictionaries."""
+"""Settings dialog with live ASR monitor, dictionary folder access, and audio test."""
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import webbrowser
 from copy import deepcopy
 
@@ -31,17 +34,17 @@ from src.audio.devices import (
     list_output_devices,
 )
 from src.audio.dsp import apply_censor_with_crossfade
-from src.core.config import AppConfig
+from src.core.config import AppConfig, get_resource_path
 
 
 class SettingsDialog(QDialog):
-    """Modal configuration dialog."""
+    """Configuration dialog with live speech recognition monitor."""
 
     def __init__(self, config: AppConfig, parent=None) -> None:
         super().__init__(parent)
         self._config = deepcopy(config)
-        self.setWindowTitle("Настройки — ChildSafe Audio Censor")
-        self.setMinimumWidth(520)
+        self.setWindowTitle("Настройки и монитор — ChildSafe Audio Censor")
+        self.setMinimumWidth(560)
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
 
         self._build_ui()
@@ -50,6 +53,16 @@ class SettingsDialog(QDialog):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
+
+        # Live ASR monitor box at the top so the user can see what Vosk hears in real time
+        self.live_monitor_label = QLabel("Слушаю эфир: (включите защиту и запустите видео/песню)")
+        self.live_monitor_label.setWordWrap(True)
+        self.live_monitor_label.setStyleSheet(
+            "background-color: #14171F; color: #A7F3D0; border: 1px solid #2D3748; "
+            "border-radius: 8px; padding: 8px 10px; font-size: 12px;"
+        )
+        layout.addWidget(self.live_monitor_label)
+
         tabs = QTabWidget(self)
         layout.addWidget(tabs)
 
@@ -95,7 +108,7 @@ class SettingsDialog(QDialog):
         audio_form.addRow("Задержка буфера:", delay_row)
 
         self.music_mode_cb = QCheckBox(
-            "Режим музыки (DSP-фильтр 300–3400 Гц для выделения вокала)"
+            "Режим музыки (выделение центрального вокала 250–3800 Гц)"
         )
         audio_form.addRow("", self.music_mode_cb)
 
@@ -126,9 +139,14 @@ class SettingsDialog(QDialog):
         self.freq_spin.setSuffix(" Гц")
         censor_form.addRow("Частота бипа:", self.freq_spin)
 
-        test_beep_btn = QPushButton("Тест запикивания")
+        btn_tools_row = QHBoxLayout()
+        test_beep_btn = QPushButton("Тест запикивания (Бип)")
         test_beep_btn.clicked.connect(self._play_test_beep)
-        censor_form.addRow("", test_beep_btn)
+        open_dict_btn = QPushButton("Открыть папку словарей (JSON)")
+        open_dict_btn.clicked.connect(self._open_dict_folder)
+        btn_tools_row.addWidget(test_beep_btn)
+        btn_tools_row.addWidget(open_dict_btn)
+        censor_form.addRow("", btn_tools_row)
 
         self.lang_combo = QComboBox()
         self.lang_combo.addItem("Русский (vosk-model-small-ru)", "ru")
@@ -136,14 +154,14 @@ class SettingsDialog(QDialog):
         censor_form.addRow("Язык речи (ASR):", self.lang_combo)
 
         self.blacklist_edit = QPlainTextEdit()
-        self.blacklist_edit.setPlaceholderText("Дополнительные запрещённые слова (по одному на строку)")
+        self.blacklist_edit.setPlaceholderText("Свои запрещённые слова (по одному на строку, например: блин)")
         self.blacklist_edit.setMaximumHeight(85)
-        censor_form.addRow("Чёрный список:", self.blacklist_edit)
+        censor_form.addRow("Свой чёрный список:", self.blacklist_edit)
 
         self.whitelist_edit = QPlainTextEdit()
         self.whitelist_edit.setPlaceholderText("Слова-исключения (не запикивать, по одному на строку)")
         self.whitelist_edit.setMaximumHeight(85)
-        censor_form.addRow("Белый список:", self.whitelist_edit)
+        censor_form.addRow("Свой белый список:", self.whitelist_edit)
 
         tabs.addTab(censor_tab, "Цензура и словари")
 
@@ -159,13 +177,33 @@ class SettingsDialog(QDialog):
         btn_row.addWidget(save_btn)
         layout.addLayout(btn_row)
 
+    def update_live_transcript(self, text: str) -> None:
+        snippet = text[-95:] if len(text) > 95 else text
+        self.live_monitor_label.setText(f"Что слышит нейросеть: {snippet}")
+
+    def notify_censored_word(self, word: str) -> None:
+        masked = word[0] + "***" if len(word) > 1 else "***"
+        self.live_monitor_label.setText(f"ЗАПИКАНО: [{masked}]")
+
+    def _open_dict_folder(self) -> None:
+        cfg_dir = get_resource_path("config")
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(cfg_dir))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(cfg_dir)])
+            else:
+                subprocess.Popen(["xdg-open", str(cfg_dir)])
+        except Exception as exc:
+            QMessageBox.information(self, "Путь к словарям", f"Словари находятся в папке:\n{cfg_dir}\n({exc})")
+
     def _populate_devices(self) -> None:
         vbc = find_vbcable_capture_device()
         if vbc is not None:
             self.vbcable_status.setText(f"Обнаружен: {vbc.name}")
             self.vbcable_status.setStyleSheet("color: #22C55E;")
         else:
-            self.vbcable_status.setText("Не обнаружен (используйте Быстрый режим или установите VB-Cable)")
+            self.vbcable_status.setText("Не обнаружен (работает Быстрый режим или скачайте VB-Cable)")
             self.vbcable_status.setStyleSheet("color: #F59E0B;")
 
         self.input_combo.clear()
@@ -201,7 +239,7 @@ class SettingsDialog(QDialog):
     def _play_test_beep(self) -> None:
         try:
             sr = 48000
-            frames = int(sr * 0.4)
+            frames = int(sr * 0.45)
             silent = np.zeros((frames, 2), dtype=np.float32)
             beep, _ = apply_censor_with_crossfade(
                 silent,

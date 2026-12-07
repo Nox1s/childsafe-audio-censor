@@ -1,4 +1,4 @@
-"""Thread-safe Lookahead Ring Buffer with timestamp-indexed censorship."""
+"""Thread-safe Lookahead Ring Buffer with hysteresis priming and timestamp-indexed censorship."""
 from __future__ import annotations
 
 import threading
@@ -14,6 +14,9 @@ class LookaheadRingBuffer:
     Circular audio buffer that delays playback by `delay_sec` seconds, allowing
     the ASR worker to censor [start_frame, end_frame] intervals *before* samples
     are read out to the speakers.
+
+    Uses priming hysteresis (`_primed`) so callback clock jitter between separate
+    WASAPI input and output devices never causes audio dropouts or freezes.
     """
 
     def __init__(
@@ -21,21 +24,20 @@ class LookaheadRingBuffer:
         sample_rate: int = 48000,
         channels: int = 2,
         delay_sec: float = 1.6,
-        max_buffer_sec: float = 6.0,
+        max_buffer_sec: float = 8.0,
     ) -> None:
         self.sample_rate = int(sample_rate)
         self.channels = int(channels)
         self.delay_frames = int(round(delay_sec * self.sample_rate))
-        self.capacity = max(int(round(max_buffer_sec * self.sample_rate)), self.delay_frames * 2 + 8192)
+        self.capacity = max(int(round(max_buffer_sec * self.sample_rate)), self.delay_frames * 3 + 16384)
 
         self._buffer = np.zeros((self.capacity, self.channels), dtype=np.float32)
         self._lock = threading.Lock()
 
-        # Monotonic absolute frame counters since stream start
         self._write_pos: int = 0
         self._read_pos: int = 0
+        self._primed: bool = False
 
-        # Censor ranges [start_frame, end_frame) that still need to be applied as frames arrive or are read
         self._censor_intervals: List[Tuple[int, int]] = []
         self._beep_phase: float = 0.0
 
@@ -61,13 +63,17 @@ class LookaheadRingBuffer:
 
     def set_delay(self, delay_sec: float) -> None:
         with self._lock:
-            self.delay_frames = int(round(max(0.1, delay_sec) * self.sample_rate))
+            new_delay = int(round(max(0.1, delay_sec) * self.sample_rate))
+            if new_delay != self.delay_frames:
+                self.delay_frames = new_delay
+                self._primed = False
 
     def reset(self) -> None:
         with self._lock:
             self._buffer.fill(0.0)
             self._write_pos = 0
             self._read_pos = 0
+            self._primed = False
             self._censor_intervals.clear()
             self._beep_phase = 0.0
 
@@ -87,7 +93,6 @@ class LookaheadRingBuffer:
             start_frame = self._write_pos
             end_frame = start_frame + n
 
-            # Prevent overflow by advancing read_pos if writer laps reader
             if end_frame - self._read_pos > self.capacity:
                 self._read_pos = end_frame - self.capacity
 
@@ -105,7 +110,6 @@ class LookaheadRingBuffer:
         if end_frame <= start_frame:
             return
         with self._lock:
-            # Drop intervals completely in the past (already played)
             if end_frame <= self._read_pos:
                 return
             clamped_start = max(start_frame, self._read_pos)
@@ -127,8 +131,8 @@ class LookaheadRingBuffer:
 
     def read(self, num_frames: int, *, bypass: bool = False) -> np.ndarray:
         """
-        Read `num_frames` delayed frames for playback.
-        If `bypass=True`, skips censorship and drains immediately when possible.
+        Read `num_frames` frames for playback without jitter dropouts.
+        If `bypass=True`, skips censorship and plays near-live audio.
         """
         out = np.zeros((num_frames, self.channels), dtype=np.float32)
         if num_frames <= 0:
@@ -136,29 +140,46 @@ class LookaheadRingBuffer:
 
         with self._lock:
             available = self._write_pos - self._read_pos
-            required = num_frames if bypass else (self.delay_frames + num_frames)
 
-            if available < required:
-                # Still priming the lookahead buffer -> output silence
-                if bypass and available > 0:
-                    to_read = min(available, num_frames)
-                    self._copy_out_locked(self._read_pos, to_read, out[:to_read])
-                    self._read_pos += to_read
+            if bypass:
+                self._primed = False
+                if available <= 0:
+                    return out
+                if available > num_frames * 4:
+                    self._read_pos = self._write_pos - num_frames
+                    available = num_frames
+                to_read = min(available, num_frames)
+                self._copy_out_locked(self._read_pos, to_read, out[:to_read])
+                self._read_pos += to_read
                 return out
 
-            # If bypass is turned on after running delayed, jump closer to live audio
-            if bypass and available > num_frames * 4:
-                self._read_pos = self._write_pos - num_frames
+            # Wait for full lookahead delay only while priming
+            if not self._primed:
+                if available < self.delay_frames + num_frames:
+                    return out
+                self._primed = True
+
+            # Once primed, keep playing continuously unless buffer truly runs dry
+            if available < num_frames:
+                self._primed = False
+                if available > 0:
+                    self._copy_out_locked(self._read_pos, available, out[:available])
+                    self._read_pos += available
+                return out
+
+            # Gentle drift cap if input device clock is slightly faster than output device
+            max_allowed = self.delay_frames + max(num_frames * 8, int(0.45 * self.sample_rate))
+            if available > max_allowed:
+                self._read_pos = self._write_pos - self.delay_frames
 
             chunk_start = self._read_pos
             chunk_end = chunk_start + num_frames
             self._copy_out_locked(chunk_start, num_frames, out)
             self._read_pos = chunk_end
 
-            if not bypass and self._censor_intervals:
+            if self._censor_intervals:
                 self._apply_intervals_to_chunk_locked(out, chunk_start, chunk_end)
 
-            # Prune expired censor intervals
             self._censor_intervals = [
                 (s, e) for (s, e) in self._censor_intervals if e > self._read_pos
             ]
@@ -187,7 +208,6 @@ class LookaheadRingBuffer:
             local_s = overlap_start - chunk_start
             local_e = overlap_end - chunk_start
 
-            # Apply fade-in ONLY at iv_start and fade-out ONLY at iv_end so multi-chunk words never leak mid-word
             is_interval_start = overlap_start == iv_start
             is_interval_end = overlap_end == iv_end
 

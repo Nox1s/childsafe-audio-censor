@@ -1,4 +1,4 @@
-"""Lookahead audio censorship engine (VB-Cable -> RingBuffer -> Speakers)."""
+"""Lookahead audio censorship engine (VB-Cable -> RingBuffer -> Speakers) with zero callback DSP."""
 from __future__ import annotations
 
 import logging
@@ -15,7 +15,6 @@ from src.audio.devices import (
     find_device_by_name,
     find_vbcable_capture_device,
 )
-from src.audio.dsp import VoicePreprocessor
 from src.audio.ring_buffer import LookaheadRingBuffer
 from src.core.config import AppConfig
 from src.core.events import CensorEvent, EngineState, StatusEvent
@@ -27,7 +26,7 @@ logger = logging.getLogger(__name__)
 class LookaheadAudioEngine:
     """
     Captures system audio from VB-Cable Output, delays playback via LookaheadRingBuffer,
-    runs Vosk ASR on a DSP-preprocessed copy, and replaces profane segments before output.
+    runs Vosk ASR on a background DSP-preprocessed stream, and replaces profane segments before output.
     """
 
     def __init__(
@@ -37,20 +36,21 @@ class LookaheadAudioEngine:
         model_path: str,
         on_censor: Optional[Callable[[CensorEvent], None]] = None,
         on_status: Optional[Callable[[StatusEvent], None]] = None,
+        on_transcript: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.config = config
         self.profanity_filter = profanity_filter
         self.model_path = model_path
         self.on_censor = on_censor
         self.on_status = on_status
+        self.on_transcript = on_transcript
 
         self._sample_rate = 48000
         self._channels = 2
-        self._blocksize = 1024  # ~21ms at 48kHz
+        self._blocksize = 2048  # ~42.6ms at 48kHz — stable against Windows scheduler jitter
 
         self._ring_buffer: Optional[LookaheadRingBuffer] = None
-        self._preprocessor: Optional[VoicePreprocessor] = None
-        self._asr_queue: queue.Queue = queue.Queue(maxsize=64)
+        self._asr_queue: queue.Queue = queue.Queue(maxsize=96)
         self._asr_worker: Optional[VoskWorker] = None
 
         self._input_stream: Optional[sd.InputStream] = None
@@ -81,8 +81,8 @@ class LookaheadAudioEngine:
             self._ring_buffer.beep_freq_hz = config.beep_freq_hz
             self._ring_buffer.beep_volume = config.beep_volume
             self._ring_buffer.set_delay(config.delay_sec)
-        if self._preprocessor is not None:
-            self._preprocessor.music_mode = config.music_mode
+        if self._asr_worker is not None:
+            self._asr_worker.set_music_mode(config.music_mode)
 
     def start(self, active: bool = True) -> None:
         if self._running:
@@ -108,7 +108,7 @@ class LookaheadAudioEngine:
             self._emit_status(EngineState.ERROR, msg)
             raise RuntimeError(msg)
 
-        self._sample_rate = int(in_dev.default_samplerate) or 48000
+        self._sample_rate = int(out_dev.default_samplerate) or int(in_dev.default_samplerate) or 48000
         self._channels = min(2, in_dev.max_input_channels, out_dev.max_output_channels)
 
         self._ring_buffer = LookaheadRingBuffer(
@@ -120,21 +120,17 @@ class LookaheadAudioEngine:
         self._ring_buffer.beep_freq_hz = self.config.beep_freq_hz
         self._ring_buffer.beep_volume = self.config.beep_volume
 
-        self._preprocessor = VoicePreprocessor(
-            input_sample_rate=self._sample_rate,
-            target_sample_rate=16000,
-            music_mode=self.config.music_mode,
-        )
-
-        self._asr_queue = queue.Queue(maxsize=64)
+        self._asr_queue = queue.Queue(maxsize=96)
         self._asr_worker = VoskWorker(
             model_path=self.model_path,
             audio_queue=self._asr_queue,
             profanity_filter=self.profanity_filter,
             source_sample_rate=self._sample_rate,
+            music_mode=self.config.music_mode,
             padding_before_ms=self.config.padding_before_ms,
             padding_after_ms=self.config.padding_after_ms,
             on_profanity=self._handle_profanity,
+            on_transcript=self.on_transcript,
         )
         self._asr_worker.start()
 
@@ -150,6 +146,7 @@ class LookaheadAudioEngine:
                 channels=self._channels,
                 dtype="float32",
                 blocksize=self._blocksize,
+                latency="high",
                 callback=self._input_callback,
             )
             self._output_stream = sd.OutputStream(
@@ -158,6 +155,7 @@ class LookaheadAudioEngine:
                 channels=self._channels,
                 dtype="float32",
                 blocksize=self._blocksize,
+                latency="high",
                 callback=self._output_callback,
             )
             self._input_stream.start()
@@ -170,28 +168,24 @@ class LookaheadAudioEngine:
 
         self._running = True
         if active:
-            self._emit_status(EngineState.RUNNING, f"Активен: {in_dev.name} → {out_dev.name}")
+            self._emit_status(EngineState.RUNNING, f"Точный режим: {in_dev.name} → {out_dev.name}")
         else:
             self._emit_status(EngineState.PAUSED, "Защита на паузе (Байпас)")
 
     def _input_callback(self, indata: np.ndarray, frames: int, time_info, status) -> None:
-        if status:
-            logger.debug("Input stream status: %s", status)
-        if self._ring_buffer is None or self._preprocessor is None:
+        if self._ring_buffer is None:
             return
 
+        # Fast memcpy only — zero DSP inside realtime audio callback!
         start_frame, end_frame = self._ring_buffer.write(indata)
 
         if self._active.is_set():
-            pcm16 = self._preprocessor.process(indata)
             try:
-                self._asr_queue.put_nowait((pcm16, start_frame, end_frame))
+                self._asr_queue.put_nowait((indata.copy(), start_frame, end_frame))
             except queue.Full:
                 pass
 
     def _output_callback(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
-        if status:
-            logger.debug("Output stream status: %s", status)
         if self._ring_buffer is None:
             outdata.fill(0.0)
             return

@@ -33,6 +33,7 @@ class AppController(QObject):
 
     status_signal = Signal(object)  # StatusEvent
     censor_signal = Signal(object)  # CensorEvent
+    transcript_signal = Signal(str)  # Live ASR text
     download_progress_signal = Signal(int, str)
     download_finished_signal = Signal(str, str)  # (model_path, error_msg)
     hotkey_signal = Signal()
@@ -53,6 +54,7 @@ class AppController(QObject):
         self._model_path: Optional[str] = None
         self._downloading_model = False
         self._pending_activate_after_download = False
+        self._active_settings_dialog: Optional[SettingsDialog] = None
 
         # UI components
         self.overlay = OverlayWidget(
@@ -66,6 +68,7 @@ class AppController(QObject):
         # Connect internal thread-safe signals
         self.status_signal.connect(self._on_status_ui)
         self.censor_signal.connect(self._on_censor_ui)
+        self.transcript_signal.connect(self._on_transcript_ui)
         self.download_progress_signal.connect(self.overlay.set_download_progress)
         self.download_finished_signal.connect(self._on_model_ready)
         self.hotkey_signal.connect(self.toggle_protection)
@@ -154,14 +157,13 @@ class AppController(QObject):
             self.engine.set_active(new_state)
             return
 
-        # Auto-fallback to loopback mode if VB-Cable is not installed
         selected_mode = self.config.mode
         if selected_mode == "lookahead" and not self.config.input_device and find_vbcable_capture_device() is None:
             selected_mode = "fallback"
             self.tray.showMessage(
                 "ChildSafe Audio Censor",
                 "VB-Cable не обнаружен — запущен Быстрый режим (WASAPI Loopback). "
-                "Для 100% вырезания мата установите VB-Cable в Настройках.",
+                "Для 100% вырезания мата до его произнесения установите VB-Cable в Настройках.",
                 QSystemTrayIcon.MessageIcon.Information,
                 6000,
             )
@@ -174,6 +176,7 @@ class AppController(QObject):
                 model_path=self._model_path,
                 on_censor=lambda ev: self.censor_signal.emit(ev),
                 on_status=lambda ev: self.status_signal.emit(ev),
+                on_transcript=lambda txt: self.transcript_signal.emit(txt),
             )
         else:
             self.engine = LoopbackAudioEngine(
@@ -182,6 +185,7 @@ class AppController(QObject):
                 model_path=self._model_path,
                 on_censor=lambda ev: self.censor_signal.emit(ev),
                 on_status=lambda ev: self.status_signal.emit(ev),
+                on_transcript=lambda txt: self.transcript_signal.emit(txt),
             )
 
         try:
@@ -204,31 +208,35 @@ class AppController(QObject):
 
     def open_settings(self) -> None:
         dialog = SettingsDialog(self.config, parent=self.overlay)
-        if dialog.exec():
-            new_cfg = dialog.get_config()
-            needs_restart = (
-                new_cfg.mode != self.config.mode
-                or new_cfg.input_device != self.config.input_device
-                or new_cfg.output_device != self.config.output_device
-                or new_cfg.language != self.config.language
-            )
-            self.config = new_cfg
-            self.config_manager.save(self.config)
-            self.overlay.set_censor_type(self.config.censor_type)
-            self.profanity_filter.update_custom_lists(
-                self.config.custom_blacklist,
-                self.config.custom_whitelist,
-            )
+        self._active_settings_dialog = dialog
+        try:
+            if dialog.exec():
+                new_cfg = dialog.get_config()
+                needs_restart = (
+                    new_cfg.mode != self.config.mode
+                    or new_cfg.input_device != self.config.input_device
+                    or new_cfg.output_device != self.config.output_device
+                    or new_cfg.language != self.config.language
+                )
+                self.config = new_cfg
+                self.config_manager.save(self.config)
+                self.overlay.set_censor_type(self.config.censor_type)
+                self.profanity_filter.update_custom_lists(
+                    self.config.custom_blacklist,
+                    self.config.custom_whitelist,
+                )
 
-            was_active = self.engine is not None and self.engine.is_active
-            if needs_restart:
-                if self.engine is not None:
-                    self.engine.stop()
-                    self.engine = None
-                self._model_path = None
-                self._ensure_model_async(activate_when_done=was_active)
-            elif self.engine is not None:
-                self.engine.update_runtime_settings(self.config)
+                was_active = self.engine is not None and self.engine.is_active
+                if needs_restart:
+                    if self.engine is not None:
+                        self.engine.stop()
+                        self.engine = None
+                    self._model_path = None
+                    self._ensure_model_async(activate_when_done=was_active)
+                elif self.engine is not None:
+                    self.engine.update_runtime_settings(self.config)
+        finally:
+            self._active_settings_dialog = None
 
     def _save_overlay_position(self, x: int, y: int) -> None:
         self.config.overlay_x = x
@@ -248,6 +256,12 @@ class AppController(QObject):
 
     def _on_censor_ui(self, event: CensorEvent) -> None:
         self.overlay.trigger_censor_flash(event.word)
+        if self._active_settings_dialog is not None:
+            self._active_settings_dialog.notify_censored_word(event.word)
+
+    def _on_transcript_ui(self, text: str) -> None:
+        if self._active_settings_dialog is not None:
+            self._active_settings_dialog.update_live_transcript(text)
 
     def shutdown(self) -> None:
         self.hotkeys.stop()

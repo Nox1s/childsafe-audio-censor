@@ -1,18 +1,19 @@
-"""Fallback audio censorship engine (WASAPI Loopback + Windows Volume Ducking + Beep)."""
+"""Fallback audio censorship engine (WASAPI Loopback + Per-App Volume Ducking + Loud Beep)."""
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import sys
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, Dict, Optional
 
 import numpy as np
 import sounddevice as sd
 
 from src.asr.vosk_worker import VoskWorker
-from src.audio.dsp import VoicePreprocessor, apply_censor_with_crossfade
+from src.audio.dsp import apply_censor_with_crossfade
 from src.core.config import AppConfig
 from src.core.events import CensorEvent, EngineState, StatusEvent
 from src.filter.profanity_filter import ProfanityFilter
@@ -20,67 +21,91 @@ from src.filter.profanity_filter import ProfanityFilter
 logger = logging.getLogger(__name__)
 
 
-class _SystemVolumeDucker:
-    """Temporarily lowers Windows master volume using pycaw during a censor event."""
+class _AppSessionDucker:
+    """
+    Ducks ONLY other applications' Windows audio sessions (browsers, music players, games)
+    via WASAPI AudioSessionManager (`ISimpleAudioVolume`), keeping Windows Master Volume
+    and our own process's 1000 Hz censor beep at 100% full clarity!
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._saved_volume: Optional[float] = None
+        self._own_pid = os.getpid()
+        self._saved_sessions: Dict[str, float] = {}
         self._restore_timer: Optional[threading.Timer] = None
-        self._endpoint = None
-        self._init_pycaw()
-
-    def _init_pycaw(self) -> None:
-        if sys.platform != "win32":
-            return
-        try:
-            from ctypes import POINTER, cast
-            from comtypes import CLSCTX_ALL
-            from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
-
-            devices = AudioUtilities.GetSpeakers()
-            interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-            self._endpoint = cast(interface, POINTER(IAudioEndpointVolume))
-        except Exception as exc:
-            logger.warning("pycaw volume control unavailable: %s", exc)
-            self._endpoint = None
 
     def duck(self, target_level: float, duration_ms: int) -> None:
-        if self._endpoint is None:
+        if sys.platform != "win32":
             return
         with self._lock:
-            try:
-                if self._saved_volume is None:
-                    self._saved_volume = float(self._endpoint.GetMasterVolumeLevelScalar())
-                ducks_to = min(self._saved_volume, max(0.0, float(target_level)))
-                self._endpoint.SetMasterVolumeLevelScalar(ducks_to, None)
+            self._apply_duck_locked(float(target_level))
+            if self._restore_timer is not None:
+                self._restore_timer.cancel()
+            self._restore_timer = threading.Timer(duration_ms / 1000.0, self.restore)
+            self._restore_timer.daemon = True
+            self._restore_timer.start()
 
-                if self._restore_timer is not None:
-                    self._restore_timer.cancel()
-                self._restore_timer = threading.Timer(duration_ms / 1000.0, self.restore)
-                self._restore_timer.daemon = True
-                self._restore_timer.start()
-            except Exception as exc:
-                logger.debug("Volume ducking error: %s", exc)
+    def _apply_duck_locked(self, target_level: float) -> None:
+        try:
+            import comtypes
+            from pycaw.pycaw import AudioUtilities
+
+            comtypes.CoInitialize()
+            try:
+                sessions = AudioUtilities.GetAllSessions()
+                for session in sessions:
+                    proc = session.Process
+                    if proc is not None and proc.pid == self._own_pid:
+                        continue
+                    vol = session.SimpleAudioVolume
+                    if vol is None:
+                        continue
+                    sid = str(getattr(session, "Identifier", "") or id(session))
+                    current = float(vol.GetMasterVolume())
+                    if sid not in self._saved_sessions:
+                        self._saved_sessions[sid] = current
+                    vol.SetMasterVolume(min(current, max(0.0, target_level)), None)
+            finally:
+                comtypes.CoUninitialize()
+        except Exception as exc:
+            logger.debug("Per-app session ducking error: %s", exc)
 
     def restore(self) -> None:
+        if sys.platform != "win32":
+            return
         with self._lock:
             if self._restore_timer is not None:
                 self._restore_timer.cancel()
                 self._restore_timer = None
-            if self._endpoint is not None and self._saved_volume is not None:
+            if not self._saved_sessions:
+                return
+            saved_copy = dict(self._saved_sessions)
+            self._saved_sessions.clear()
+
+            try:
+                import comtypes
+                from pycaw.pycaw import AudioUtilities
+
+                comtypes.CoInitialize()
                 try:
-                    self._endpoint.SetMasterVolumeLevelScalar(self._saved_volume, None)
-                except Exception:
-                    pass
-                self._saved_volume = None
+                    for session in AudioUtilities.GetAllSessions():
+                        proc = session.Process
+                        if proc is not None and proc.pid == self._own_pid:
+                            continue
+                        sid = str(getattr(session, "Identifier", "") or "")
+                        if sid in saved_copy and session.SimpleAudioVolume is not None:
+                            session.SimpleAudioVolume.SetMasterVolume(saved_copy[sid], None)
+                finally:
+                    comtypes.CoUninitialize()
+            except Exception as exc:
+                logger.debug("Session volume restore error: %s", exc)
 
 
 class LoopbackAudioEngine:
     """
     Zero-driver fallback engine for Windows 11.
     Captures desktop audio via PyAudioWPatch WASAPI Loopback, detects profanity via Vosk,
-    instantly ducks system volume, and plays a censor beep.
+    instantly mutes other apps' audio sessions, and plays a clean audible censor beep.
     """
 
     def __init__(
@@ -90,22 +115,24 @@ class LoopbackAudioEngine:
         model_path: str,
         on_censor: Optional[Callable[[CensorEvent], None]] = None,
         on_status: Optional[Callable[[StatusEvent], None]] = None,
+        on_transcript: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.config = config
         self.profanity_filter = profanity_filter
         self.model_path = model_path
         self.on_censor = on_censor
         self.on_status = on_status
+        self.on_transcript = on_transcript
 
         self._running = False
         self._active = threading.Event()
         self._stop_event = threading.Event()
         self._capture_thread: Optional[threading.Thread] = None
-        self._asr_queue: queue.Queue = queue.Queue(maxsize=64)
+        self._asr_queue: queue.Queue = queue.Queue(maxsize=96)
         self._asr_worker: Optional[VoskWorker] = None
-        self._ducker = _SystemVolumeDucker()
-        self._preprocessor: Optional[VoicePreprocessor] = None
+        self._ducker = _AppSessionDucker()
         self._last_beep_time = 0.0
+        self._ignore_capture_until = 0.0
 
     @property
     def is_running(self) -> bool:
@@ -126,8 +153,8 @@ class LoopbackAudioEngine:
 
     def update_runtime_settings(self, config: AppConfig) -> None:
         self.config = config
-        if self._preprocessor is not None:
-            self._preprocessor.music_mode = config.music_mode
+        if self._asr_worker is not None:
+            self._asr_worker.set_music_mode(config.music_mode)
 
     def start(self, active: bool = True) -> None:
         if self._running:
@@ -179,22 +206,19 @@ class LoopbackAudioEngine:
 
             sample_rate = int(default_speakers["defaultSampleRate"])
             channels = int(default_speakers["maxInputChannels"])
-            chunk_frames = 1024
+            chunk_frames = 2048
 
-            self._preprocessor = VoicePreprocessor(
-                input_sample_rate=sample_rate,
-                target_sample_rate=16000,
-                music_mode=self.config.music_mode,
-            )
-            self._asr_queue = queue.Queue(maxsize=64)
+            self._asr_queue = queue.Queue(maxsize=96)
             self._asr_worker = VoskWorker(
                 model_path=self.model_path,
                 audio_queue=self._asr_queue,
                 profanity_filter=self.profanity_filter,
                 source_sample_rate=sample_rate,
+                music_mode=self.config.music_mode,
                 padding_before_ms=0,
                 padding_after_ms=0,
                 on_profanity=self._handle_profanity,
+                on_transcript=self.on_transcript,
             )
             self._asr_worker.start()
 
@@ -214,17 +238,21 @@ class LoopbackAudioEngine:
 
             frame_counter = 0
             while not self._stop_event.is_set():
+                if stream.get_read_available() < chunk_frames:
+                    time.sleep(0.01)
+                    continue
                 raw = stream.read(chunk_frames, exception_on_overflow=False)
+                frame_counter += chunk_frames
                 if not self._active.is_set():
                     continue
+                if time.monotonic() < self._ignore_capture_until:
+                    continue
+
                 samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
                 if channels > 1:
                     samples = samples.reshape(-1, channels)
-                pcm16 = self._preprocessor.process(samples)
-                start_f = frame_counter
-                frame_counter += chunk_frames
                 try:
-                    self._asr_queue.put_nowait((pcm16, start_f, frame_counter))
+                    self._asr_queue.put_nowait((samples, frame_counter - chunk_frames, frame_counter))
                 except queue.Full:
                     pass
         except Exception as exc:
@@ -251,9 +279,12 @@ class LoopbackAudioEngine:
         self._last_beep_time = now
 
         duration_ms = self.config.ducking_duration_ms
-        self._ducker.duck(self.config.ducking_level, duration_ms)
+        # Mute other apps completely (0.0) during the swear word while our own beep plays at full configured volume!
+        duck_to = 0.0 if self.config.censor_type == "mute" else min(0.02, self.config.ducking_level)
+        self._ducker.duck(duck_to, duration_ms)
 
         if self.config.censor_type == "beep":
+            self._ignore_capture_until = now + (duration_ms / 1000.0) + 0.12
             threading.Thread(
                 target=self._play_beep_async,
                 args=(duration_ms,),
@@ -273,7 +304,7 @@ class LoopbackAudioEngine:
                 mode="beep",
                 sample_rate=sr,
                 freq_hz=self.config.beep_freq_hz,
-                volume=self.config.beep_volume,
+                volume=max(0.45, self.config.beep_volume),
                 fade_ms=15.0,
             )
             sd.play(beep, samplerate=sr, blocking=False)
