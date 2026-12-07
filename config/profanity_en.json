@@ -1,0 +1,36 @@
+{
+  "language": "en",
+  "description": "English profanity patterns and safe whitelist exceptions",
+  "patterns": [
+    "\\bfuck[a-z]*\\b",
+    "\\bshit[a-z]*\\b",
+    "\\bbitch[a-z]*\\b",
+    "\\basshole[a-z]*\\b",
+    "\\bmotherfuck[a-z]*\\b",
+    "\\bcunt[a-z]*\\b",
+    "\\bdickhead[a-z]*\\b",
+    "\\bbastard[a-z]*\\b",
+    "\\bwhore[a-z]*\\b",
+    "\\bslut[a-z]*\\b"
+  ],
+  "whitelist": [
+    "scunthorpe",
+    "classic",
+    "assistant",
+    "assign",
+    "pass",
+    "grass",
+    "class",
+    "glass",
+    "brass",
+    "bass",
+    "mass",
+    "compass",
+    "harass",
+    "embarrass",
+    "assume",
+    "asset",
+    "shiitake",
+    "mishit"
+  ]
+}

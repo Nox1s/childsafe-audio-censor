@@ -1,0 +1,21 @@
+{
+  "mode": "lookahead",
+  "censor_type": "beep",
+  "delay_sec": 1.6,
+  "padding_before_ms": 140,
+  "padding_after_ms": 180,
+  "beep_freq_hz": 1000,
+  "beep_volume": 0.35,
+  "ducking_level": 0.05,
+  "ducking_duration_ms": 650,
+  "music_mode": true,
+  "language": "ru",
+  "input_device": "",
+  "output_device": "",
+  "hotkey": "<ctrl>+<shift>+m",
+  "overlay_x": 40,
+  "overlay_y": 40,
+  "overlay_opacity": 0.92,
+  "custom_blacklist": [],
+  "custom_whitelist": []
+}
