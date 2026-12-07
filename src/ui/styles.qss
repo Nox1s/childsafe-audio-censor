@@ -1,0 +1,146 @@
+/* Windows 11 Dark / Mica-inspired styling for ChildSafe Audio Censor */
+
+#OverlayContainer {
+    background-color: rgba(28, 30, 36, 232);
+    border: 1px solid rgba(255, 255, 255, 34);
+    border-radius: 18px;
+}
+
+#OverlayContainer[censorFlash="true"] {
+    background-color: rgba(110, 26, 34, 240);
+    border: 1px solid rgba(255, 95, 109, 210);
+}
+
+QLabel {
+    color: #F3F4F6;
+    font-family: "Segoe UI", "Inter", sans-serif;
+}
+
+#StatusDot {
+    border-radius: 6px;
+    min-width: 12px;
+    max-width: 12px;
+    min-height: 12px;
+    max-height: 12px;
+    background-color: #6B7280;
+}
+
+#StatusDot[state="running"] {
+    background-color: #22C55E;
+}
+
+#StatusDot[state="paused"] {
+    background-color: #9CA3AF;
+}
+
+#StatusDot[state="starting"] {
+    background-color: #F59E0B;
+}
+
+#StatusDot[state="error"] {
+    background-color: #EF4444;
+}
+
+#StatusDot[state="flash"] {
+    background-color: #FF3B5C;
+}
+
+#ToggleBtn {
+    background-color: #2D3340;
+    color: #E5E7EB;
+    border: 1px solid rgba(255, 255, 255, 28);
+    border-radius: 12px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+#ToggleBtn:hover {
+    background-color: #394152;
+}
+
+#ToggleBtn[active="true"] {
+    background-color: #16A34A;
+    color: #FFFFFF;
+    border: 1px solid #22C55E;
+}
+
+#ToggleBtn[active="true"]:hover {
+    background-color: #15803D;
+}
+
+#ModeBtn, #IconBtn {
+    background-color: rgba(255, 255, 255, 16);
+    color: #E5E7EB;
+    border: 1px solid rgba(255, 255, 255, 20);
+    border-radius: 10px;
+    padding: 4px 9px;
+    font-size: 11px;
+}
+
+#ModeBtn:hover, #IconBtn:hover {
+    background-color: rgba(255, 255, 255, 30);
+}
+
+#CounterLabel {
+    color: #9CA3AF;
+    font-size: 11px;
+    padding: 0 4px;
+}
+
+QDialog {
+    background-color: #1C1E24;
+    color: #F3F4F6;
+    font-family: "Segoe UI", sans-serif;
+}
+
+QTabWidget::pane {
+    border: 1px solid #323642;
+    border-radius: 8px;
+    background-color: #22252D;
+}
+
+QTabBar::tab {
+    background-color: #1C1E24;
+    color: #9CA3AF;
+    padding: 8px 16px;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+}
+
+QTabBar::tab:selected {
+    background-color: #22252D;
+    color: #FFFFFF;
+    font-weight: 600;
+}
+
+QComboBox, QSpinBox, QPlainTextEdit {
+    background-color: #16181D;
+    color: #F3F4F6;
+    border: 1px solid #383D4B;
+    border-radius: 6px;
+    padding: 5px 8px;
+}
+
+QPushButton {
+    background-color: #2E3440;
+    color: #F3F4F6;
+    border: 1px solid #434C5E;
+    border-radius: 6px;
+    padding: 6px 14px;
+}
+
+QPushButton:hover {
+    background-color: #3B4252;
+}
+
+QPushButton#PrimaryBtn {
+    background-color: #2563EB;
+    border: 1px solid #3B82F6;
+    color: #FFFFFF;
+    font-weight: 600;
+}
+
+QPushButton#PrimaryBtn:hover {
+    background-color: #1D4ED8;
+}
